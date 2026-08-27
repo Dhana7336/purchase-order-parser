@@ -26,6 +26,40 @@ Tests:
 pytest tests/ -v
 ```
 
+## Generated output
+
+`output/parsed_purchase_order.xlsx` is committed — 12 rows (one per SKU), 23
+columns matching `input/output_template_blank.xlsx` exactly. The header text and
+column order are read from the template at runtime, not hardcoded a second time,
+so the output schema can't silently drift from the template.
+
+## Requirements mapping
+
+- **Header fields** (buyer, ship terms, PO#, ref master PO#, ship date, vendor,
+  ship to, bill to) → [`src/parser.py`](src/parser.py) (`_parse_header`)
+- **One row per SKU, matching `output_template_blank.xlsx` exactly** →
+  [`src/main.py`](src/main.py) — columns read from the template at runtime
+  (`read_template_columns`), one row appended per parsed line item, the header
+  fields repeated on every row
+- **Validation** — recompute `EXT QTY = CTNS × CSPK` and
+  `EXT COST = COST × EXT QTY`, flag any row that disagrees with the PO →
+  [`src/validator.py`](src/validator.py), with flagged cells highlighted by
+  [`src/main.py`](src/main.py)
+- **README** covering approach, assumptions, and what I'd change → this file
+
+## Project structure
+
+```
+src/
+  parser.py       vendor PO text  -> POHeader + list[LineItem]
+  validator.py    recompute EXT QTY / EXT COST, flag mismatches
+  main.py         CLI entry point: read template, build rows, write the .xlsx
+tests/
+  test_parser.py  parser + validator tests (pytest tests/ -v)
+input/            the supplied purchase_order_sample.txt + output_template_blank.xlsx
+output/           parsed_purchase_order.xlsx (committed)
+```
+
 ## Parsing approach
 
 The item table looks fixed-width, but only half of it actually is. I measured
@@ -34,12 +68,13 @@ header rather than guessing from eyeballing the text — the department, SKU,
 vendor part #, and description fields are reliably fixed-width (needed since
 description text itself contains spaces and `/`, e.g. `"NORDPEAK ASHER STRIPE
 F/Q DVT GRAY"`, so a naive whitespace-split would fragment it). The remaining
-numeric fields (retail, cost, ext cost, cartons, case pack, ext qty, cube,
-kilograms) are right-aligned and their column widths shift row to row
+numeric fields (`RETAIL`, `COST`, `EXT COST`, `CTNS`, `CSPK`, `EXT QTY`, `CUBE`,
+`KILOGRAMS`) are right-aligned and their column widths shift row to row
 (`6718.400` vs `82913.600`) — fixed-width slicing misaligns them, so those are
-recovered with a plain whitespace-split on the remainder of the line instead,
-verified to always yield exactly 8 tokens in a stable order across every row in
-the sample before relying on it.
+recovered with a plain whitespace-split on the remainder of the line instead.
+That split yields exactly 8 tokens in a stable order on every row of the sample;
+the parser checks the count on every row and raises if it is ever not 8, rather
+than silently misreading a malformed line.
 
 Each item's UPC is the line immediately below it — matched positionally (next
 line after an item line), not by any label, since that's literally how the
@@ -65,13 +100,15 @@ computed with `Decimal` (never `float`) so the check is exact, not
 approximate. `EXT COST` is compared at 3 decimal places to match the PO's own
 printed precision. On the supplied sample, every line item validates cleanly —
 to confirm the mismatch path actually works (not just the all-clear path), I
-ran it against a deliberately corrupted copy with one EXT Cost changed and
-confirmed both the console summary and the spreadsheet correctly flagged it.
+ran it against a deliberately corrupted copy with one `EXT COST` value changed
+and confirmed both the console summary and the spreadsheet correctly flagged it.
 
-Rather than inventing a new "mismatch" column (the template's columns are
-fixed), a flagged row's `EXT QTY`/`EXT Cost` cells get a highlighted fill color
-in the output spreadsheet, and the console output lists every flagged SKU with
-its parsed vs. expected values.
+Rather than inventing a new mismatch column, the affected `EXT QTY` / `EXT COST`
+cells are highlighted in the generated spreadsheet, and the CLI prints a concise
+diagnostic for each flagged SKU with its parsed and expected values. In a
+production pipeline, I would represent validation failures explicitly in the
+data model or a separate exceptions output rather than relying on presentation
+formatting.
 
 ## Assumptions
 
@@ -91,29 +128,23 @@ its parsed vs. expected values.
   storage layer — the exactness that matters is in the *validation*
   arithmetic, not the cell's on-disk representation).
 
-## Generated output
-
-`output/parsed_purchase_order.xlsx` is committed — 12 rows (one per SKU), 23
-columns matching `input/output_template_blank.xlsx` exactly, header text and
-order read from the template at runtime rather than hardcoded a second time so
-they can't silently drift apart.
-
 ## What I'd improve with more time
 
-- Cross-check the recomputed `Total Cost` against the PO's own printed
-  `TOTALS:`/`Total Invoice Value` line as an extra consistency assertion,
-  instead of only trusting the recomputed sum.
-- Support multiple purchase orders in one input (or a directory of files),
-  rather than the current one-PO-per-run assumption.
-- A visible "why" next to a flagged cell (a cell comment, or a dedicated legend
-  row) for anyone opening the file without color vision — the highlight alone
-  isn't accessible on its own.
-- Generalize the fixed-width boundary detection beyond this one vendor's
-  layout — right now the boundaries are measured against this specific
-  document, not derived generically from an arbitrary ruler line at runtime.
+- Cross-check the recomputed `Total Cost` against the PO's printed `TOTALS:` and
+  `Total Invoice Value` as an additional document-level validation.
 
-## AI usage
+- Generalize column-boundary detection for additional vendor PO layouts instead
+  of relying on the structure of this sample document.
 
-Built with Claude Code assisting on implementation and testing. `CLAUDE.md` is
-committed as-is — the actual context file used to guide it while working in
-this repository.
+- Support batch processing of multiple purchase-order files.
+
+- Represent validation failures explicitly in a separate exceptions output or
+  structured validation result rather than relying primarily on spreadsheet
+  highlighting.
+
+## AI-assisted development
+
+Claude Code was used as a development assistant while implementing and reviewing
+the parser. I verified the parsing behavior, validation calculations, generated
+spreadsheet, and test results independently. The `CLAUDE.md` file used during
+development is committed with the repository.
